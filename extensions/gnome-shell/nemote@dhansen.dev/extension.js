@@ -11,6 +11,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {ServiceLifecycle} from './serviceLifecycle.js';
+import {commonModifierMask, ShortcutReleaseGuard} from './shortcutRelease.js';
 
 let _ = extensionGettext;
 
@@ -480,6 +481,13 @@ export default class NeMoteExtension extends Extension {
         });
         this._settings = this.getSettings();
         this._state = {};
+        this._shortcutRelease = new ShortcutReleaseGuard({
+            readModifiers: () => global.get_pointer()[2],
+            readMask: () => this._shortcutModifierMask(),
+            schedule: check => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, check),
+            cancel: id => GLib.Source.remove(id),
+            release: hold => this._callRemote('ReleaseShortcut', hold),
+        });
         this._profiles = [];
         this._selectedProfile = '';
         this._signalIds = [];
@@ -497,6 +505,7 @@ export default class NeMoteExtension extends Extension {
 
     disable() {
         this._enabled = false;
+        this._shortcutRelease?.reset();
         this._injector?.cancel();
         if (this._insertionFocusId)
             global.display.disconnect(this._insertionFocusId);
@@ -564,6 +573,7 @@ export default class NeMoteExtension extends Extension {
                 this._nameOwnerSignalId = proxy.connect('notify::g-name-owner', () => {
                     if (!this._enabled || lifecycle !== this._lifecycle)
                         return;
+                    this._shortcutRelease?.reset();
                     const owner = proxy.g_name_owner;
                     this._serviceLifecycle.observeOwner(owner);
                     this._setAvailable(Boolean(owner));
@@ -894,8 +904,35 @@ export default class NeMoteExtension extends Extension {
         });
     }
 
+    _shortcutModifierMask() {
+        // This is a GNOME-only compatibility fallback, not a second shortcut
+        // registration. Missing schemas/unknown bindings leave the portal alone.
+        try {
+            const schema = Gio.SettingsSchemaSource.get_default().lookup(
+                'org.gnome.settings-daemon.global-shortcuts.application', true);
+            if (!schema)
+                return 0;
+            const settings = new Gio.Settings({settings_schema: schema,
+                path: '/org/gnome/settings-daemon/global-shortcuts/dev.nemote.Service/'});
+            const rows = settings.get_value('shortcuts').recursiveUnpack();
+            const accelerators = rows.find(([id]) => id === 'dictation')?.[1]?.shortcuts;
+            if (!Array.isArray(accelerators))
+                return 0;
+            const m = Clutter.ModifierType;
+            return commonModifierMask(accelerators, {
+                shift: m.SHIFT_MASK, control: m.CONTROL_MASK, ctrl: m.CONTROL_MASK,
+                primary: m.CONTROL_MASK, alt: m.MOD1_MASK, mod1: m.MOD1_MASK,
+                super: m.SUPER_MASK,
+            });
+        } catch (error) {
+            logError(error, 'NeMote modifier-release safeguard unavailable');
+            return 0;
+        }
+    }
+
     _handleState(state) {
         this._state = state;
+        this._shortcutRelease?.update(numberValue(state.shortcut_hold_id) ?? 0);
         if (typeof state.model_preset === 'string') {
             this._selectedProfile = state.model_preset;
             this._syncProfileMenu();
@@ -916,6 +953,8 @@ export default class NeMoteExtension extends Extension {
     }
 
     _setAvailable(available) {
+        if (!available)
+            this._shortcutRelease?.reset();
         if (!available)
             this._injector?.cancel();
         this._indicator?.setState(this._state, available);

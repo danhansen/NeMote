@@ -106,6 +106,7 @@ public:
     // Behavior remains a Shell preference, passed to this service on connect.
     std::string shortcut_mode = "toggle";
     bool shortcut_pressed = false, shortcut_started_dictation = false;
+    guint64 shortcut_hold_id = 0;
 
     explicit Service(const fs::path& path) : config_path(path) {
         fs::path prefix = fs::canonical("/proc/self/exe").parent_path().parent_path();
@@ -132,6 +133,8 @@ public:
             {"shortcut_description", shortcuts ? shortcuts->description : ""},
             {"shortcut_error", shortcuts ? shortcuts->error : ""},
             {"shortcut_hint", shortcuts ? shortcuts->hint : ""},
+            {"shortcut_hold_id", shortcut_pressed && shortcut_started_dictation &&
+                (listening || loading) && !stopping ? shortcut_hold_id : guint64(0)},
             {"installing", bool(installer)}, {"installing_profile", installer ? installer->profile : ""},
             {"session_id", session_id}, {"seq", seq}, {"backend", "nemo-speech"}, {"model_profile", "nemo-q8"},
             {"model_family", config.at("model_family")}, {"model_preset", preset(config)}, {"input_device", config.at("input_device")},
@@ -243,6 +246,7 @@ public:
     void start() {
         if (stopping || installer) throw std::runtime_error("Wait for dictation to stop or model installation to finish");
         if (listening) return;
+        shortcut_started_dictation = false; // A new session has no shortcut owner until activation assigns it.
         if (!pnc_ready(config)) throw std::runtime_error("PnC model is not installed. Install the selected punctuation model in NeMote preferences, or disable punctuation restoration.");
         if (!worker) {
             if (!installed(config)) throw std::runtime_error("NeMo model is not installed at " + runtime(config).string());
@@ -255,6 +259,7 @@ public:
         signal("SessionStarted", g_variant_new("(t)", session_id)); changed();
     }
     void stop() {
+        shortcut_started_dictation = false;
         if (stopping) return;
         listening = false;
         if (worker) { stopping = true; send({{"command", "stop"}}); }
@@ -308,6 +313,7 @@ public:
         shortcut_pressed = active;
         if (!active) {
             if (std::exchange(shortcut_started_dictation, false) && !shutting_down) stop();
+            changed();
             return;
         }
         if (shell.empty() || shutting_down) return;
@@ -315,8 +321,10 @@ public:
             if (shortcut_mode == "push-to-talk") {
                 // Do not stop a session that was started from the panel.
                 if (!listening && !stopping) {
+                    ++shortcut_hold_id;
                     start();
                     shortcut_started_dictation = true;
+                    changed(); // Arm the Shell safeguard only after this hold owns dictation.
                 }
             } else if (listening || stopping) stop();
             else start();
@@ -376,6 +384,13 @@ public:
         } else {
             if (name == "RegisterShellClient") { shell = sender; ensure_shortcuts(); }
             else if (name == "ConfigureShortcut") { ensure_shortcuts(); shortcuts->configure(); }
+            else if (name == "ReleaseShortcut") {
+                guint64 hold;
+                g_variant_get(params, "(t)", &hold);
+                if (sender != shell) throw std::runtime_error("Only the registered Shell client may release a shortcut");
+                if (hold == shortcut_hold_id && shortcut_mode == "push-to-talk" && shortcut_started_dictation)
+                    shortcut_event(false);
+            }
             else if (name == "SetShortcutMode") {
                 auto mode = string_arg();
                 if (mode != "toggle" && mode != "push-to-talk") throw std::invalid_argument("Unknown shortcut behavior");

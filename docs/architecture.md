@@ -44,6 +44,17 @@ raw key-event monitoring. Losing the portal releases any held push-to-talk
 session. The shortcut behavior remains a GSettings preference, sent to the
 service when the Shell connects or preferences changes it.
 
+For shortcut-started push-to-talk only, the Shell also checks modifier state
+every 30 ms while the hold is active. This works around Mutter missing a portal
+release when the modifier is released before the main key. The fallback reads
+GNOME's saved accelerator definitions (never translated trigger descriptions)
+and watches only supported modifiers common to all configured alternatives.
+Unknown bindings and modifier-free shortcuts use portal releases alone. It does
+not grab input or rely on key repeat. A hold-specific `ReleaseShortcut` request
+from the registered Shell client clears the pressed state and stops only that
+hold; stale requests cannot stop a newer hold or panel-started dictation.
+Polling is removed on release, service-owner change, or extension disable.
+
 The Shell extension owns the panel indicator and text insertion via GNOME's
 input-method interface. Partials are replaceable preedit; commits insert only the
 uncommitted suffix. No clipboard, X11 automation, or extra keyboard daemon is used.

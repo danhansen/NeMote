@@ -198,6 +198,32 @@ def main():
             portal.key(False)
             wait(lambda state: not state["listening"] and not state["stopping"])
 
+            # Modifier-first release may never emit Deactivated on GNOME.
+            portal.key(True)
+            held = wait(lambda state: state["listening"] and state["shortcut_hold_id"] != 0)
+            hold = held["shortcut_hold_id"]
+            call("ReleaseShortcut", GLib.Variant("(t)", (hold,)))
+            wait(lambda state: not state["listening"] and not state["stopping"] and not state["shortcut_hold_id"])
+            portal.key(True)
+            wait(lambda state: state["listening"] and state["shortcut_hold_id"] > hold)
+            call("ReleaseShortcut", GLib.Variant("(t)", (hold,)))
+            assert call("GetState")[0]["listening"], "Stale releases must not stop a newer hold"
+            portal.key(False)
+            wait(lambda state: not state["listening"] and not state["stopping"])
+
+            # A manual stop followed by a panel start must discard hold ownership.
+            portal.key(True)
+            held = wait(lambda state: state["shortcut_hold_id"] != 0)
+            call("Stop")
+            wait(lambda state: not state["listening"] and not state["stopping"])
+            call("Start")
+            wait(lambda state: state["listening"])
+            call("ReleaseShortcut", GLib.Variant("(t)", (held["shortcut_hold_id"],)))
+            portal.key(False)
+            assert wait(lambda state: state["listening"])["shortcut_hold_id"] == 0
+            call("Stop")
+            wait(lambda state: not state["listening"] and not state["stopping"])
+
             call("SetShortcutMode", GLib.Variant("(s)", ("toggle",)))
             portal.key(True)
             wait(lambda state: state["listening"])
@@ -211,6 +237,9 @@ def main():
             call("SetShortcutMode", GLib.Variant("(s)", ("push-to-talk",)))
             call("Start")
             wait(lambda state: state["listening"])
+            assert call("GetState")[0]["shortcut_hold_id"] == 0
+            call("ReleaseShortcut", GLib.Variant("(t)", (hold,)))
+            assert call("GetState")[0]["listening"]
             portal.key(True)
             wait(lambda state: state["listening"])
             portal.key(False)
